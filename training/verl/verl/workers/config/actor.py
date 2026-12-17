@@ -126,6 +126,9 @@ class ActorConfig(BaseConfig):
     rollout_n: int = 1  # must be override by sampling config
     model_config: HFModelConfig = field(default_factory=BaseConfig)
     opd_refresh_advantage: bool = False
+    reuse_normalization: str = "auto"  # After epoch 0: auto (legacy), sample, or token
+    asym_reuse_domains: list[str] = field(default_factory=list)
+    asym_reuse_max_epochs: list[int] = field(default_factory=list)
     opd_reward_weight_mode: str = "student_p"
 
     def __post_init__(self):

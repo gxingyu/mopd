@@ -36,3 +36,31 @@ experiments/20260527_021546
 
 # Local open-source staging area (35 G of weights + data); never commit.
 ms_sync/
+
+# Local environment, downloaded artifacts and experiment outputs
+/.venv/
+/.cache/
+/models/
+/datasets/
+/runs/
+/ckpt/
+/logs/
+
+# Model shards, optimizer states and downloaded datasets outside the usual roots
+/checkpoints/
+/outputs/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.gguf
+*.bin
+*.parquet
+*.arrow
+*.incomplete
+
+# Local reports, progress notes and private keys
+/reports/
+/progress.md
+*.pem
+*.key

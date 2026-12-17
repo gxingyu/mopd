@@ -1160,6 +1160,7 @@ def compute_policy_loss_vanilla(
     config: Optional[DictConfig | AlgoConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
     format_mask: torch.Tensor | None = None,
+    return_topk_clip_counts: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -1244,10 +1245,10 @@ def compute_policy_loss_vanilla(
             # KL: Sum over K, then masked mean
             ppo_kl = verl_F.masked_mean(-negative_approx_kl.sum(dim=-1), response_mask)
             
-            # Clipfrac: Need to broadcast mask to 3D for correct calculation
-            # mask: (B, T) -> (B, T, 1) broadcastable to (B, T, K)
-            mask_3d = response_mask.unsqueeze(-1)
-            pg_clipfrac = verl_F.masked_mean((pg_losses2 > pg_losses1).float(), mask_3d)
+            # Normalize over both valid positions and candidates. Broadcasting
+            # the mask only in the numerator would inflate the rate by K.
+            clipped = pg_losses2 > pg_losses1
+            pg_clipfrac = verl_F.masked_mean(clipped.float().mean(dim=-1), response_mask)
             pg_clipfrac_lower = torch.tensor(0.0, device=log_prob.device) # Placeholder
     else:
         # Standard 2D case
@@ -1290,7 +1291,61 @@ def compute_policy_loss_vanilla(
         "actor/ppo_kl": ppo_kl.detach().item(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
     }
+    if return_topk_clip_counts and log_prob.ndim == 2:
+        pg_metrics["_topk_clip_counts"] = ((pg_losses2 > pg_losses1) & response_mask.bool()).sum(dim=1)
+    if return_topk_clip_counts and log_prob.ndim == 3:
+        pg_metrics["_topk_clip_counts"] = (clipped & response_mask.bool().unsqueeze(-1)).sum(dim=(1, 2))
     return pg_loss, pg_metrics
+
+
+@register_policy_loss("cispo_opd")
+def compute_policy_loss_cispo_opd(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[DictConfig | ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    format_mask: torch.Tensor | None = None,
+    sampled_log_prob: torch.Tensor | None = None,
+    sampled_old_log_prob: torch.Tensor | None = None,
+):
+    """Clip the detached importance weight of the sampled token, once per position.
+
+    Top-K advantages already contain the student distribution. The sampled
+    token need not be in the candidate set, so candidate zero is never a proxy.
+    """
+    if log_prob.ndim not in (2, 3) or log_prob.shape != advantages.shape:
+        raise ValueError("Expected aligned 2D or Top-K log probabilities and advantages")
+    if log_prob.ndim == 2:
+        sampled_log_prob, sampled_old_log_prob = log_prob, old_log_prob
+    if response_mask.shape != log_prob.shape[:2] or any(
+        t is None or t.shape != response_mask.shape for t in (sampled_log_prob, sampled_old_log_prob)
+    ):
+        raise ValueError("CISPO-OPD requires both [B,T] sampled-token log probabilities")
+    low = config.clip_ratio if config.clip_ratio_low is None else config.clip_ratio_low
+    high = config.clip_ratio if config.clip_ratio_high is None else config.clip_ratio_high
+    if not 0 <= low < 1 or high < 0:
+        raise ValueError("CISPO-OPD requires 0 <= clip_ratio_low < 1 and clip_ratio_high >= 0")
+    if format_mask is not None:
+        response_mask = response_mask * format_mask.reshape(-1, 1)
+    with torch.no_grad():
+        delta = (sampled_log_prob - sampled_old_log_prob).clamp(-20, 20)
+        ratio = delta.exp()
+        weight = ratio.clamp(1 - low, 1 + high)
+        below = ratio < 1 - low
+        metrics = {
+            "actor/pg_clipfrac": verl_F.masked_mean((below | (ratio > 1 + high)).float(), response_mask).item(),
+            "actor/pg_clipfrac_lower": verl_F.masked_mean(below.float(), response_mask).item(),
+            "actor/ppo_kl": verl_F.masked_mean(-delta, response_mask).item(),
+        }
+    losses = -advantages.detach() * log_prob
+    if log_prob.ndim == 3:
+        losses = losses.sum(-1)
+    if rollout_is_weights is not None:
+        weight = weight * rollout_is_weights.detach()
+    return agg_loss(losses * weight, response_mask, loss_agg_mode), metrics
 
 
 @register_policy_loss("gspo")

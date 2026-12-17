@@ -1,0 +1,258 @@
+{
+  "Qwen/Qwen3-1.7B": {
+    "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "files": {
+      "LICENSE": [
+        11343,
+        "6634c8cc3133b3848ec74b9f275acaaa1ea618ab"
+      ],
+      "README.md": [
+        13963,
+        "88aaef81cfe31bcdfe47203649a69ff12042826a"
+      ],
+      "config.json": [
+        726,
+        "044a86ecf7cb32238f3fae4184e55d354787edec"
+      ],
+      "generation_config.json": [
+        239,
+        "20a8a9156fc8c3f25295ca067f61fdf120d517c5"
+      ],
+      "merges.txt": [
+        1671853,
+        "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7"
+      ],
+      "model-00001-of-00002.safetensors": [
+        3441185608,
+        "169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5"
+      ],
+      "model-00002-of-00002.safetensors": [
+        622329984,
+        "912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9"
+      ],
+      "model.safetensors.index.json": [
+        25605,
+        "986d7db875b47d21f68530f6baac038f1b297b39"
+      ],
+      "tokenizer.json": [
+        11422654,
+        "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+      ],
+      "tokenizer_config.json": [
+        9732,
+        "417d038a63fa3de29cfde265caedae14d1a58d92"
+      ],
+      "vocab.json": [
+        2776833,
+        "4783fe10ac3adce15ac8f358ef5462739852c569"
+      ]
+    }
+  },
+  "pb09204048/Qwen3-4B-Math-RL-Specialist": {
+    "revision": "f7e054bf5372c1fce8618e8e16167d04e4a273a0",
+    "files": {
+      "LICENSE": [
+        11343,
+        "6634c8cc3133b3848ec74b9f275acaaa1ea618ab"
+      ],
+      "README.md": [
+        10139,
+        "fd8e8e11998fc0c95fcdc17ea3a3b7caf6e31386"
+      ],
+      "chat_template.jinja": [
+        4251,
+        "89b61d89a24787007b66c274cd65e394265891ee"
+      ],
+      "config.json": [
+        1594,
+        "aa4749eb108a5e5f1af9f36b183150f67cb6f7eb"
+      ],
+      "evaluation/protocol.json": [
+        2051,
+        "95c4eb725c0b6e50a43b437e088d0dad59683bf5"
+      ],
+      "generation_config.json": [
+        240,
+        "e72f0915e149a5b4ed953dfc9cdf890be156d94b"
+      ],
+      "model-00001-of-00003.safetensors": [
+        3978184840,
+        "6dfcee398cd35c2048a364881e235d621884bbdc8f96c03c9821ee2bee665e50"
+      ],
+      "model-00002-of-00003.safetensors": [
+        3990066136,
+        "b6944e954f7286b31980be294a8f9c6833c245be6ca0c50ede7382bcc758bc79"
+      ],
+      "model-00003-of-00003.safetensors": [
+        854643392,
+        "ab9b755120ec36d5240ea49fb3f27a99588932eb920739b45c54d3c347f35c40"
+      ],
+      "model.safetensors.index.json": [
+        32913,
+        "f8c7d5066ce83a5e01644357698340924d3e55d3"
+      ],
+      "model_provenance.json": [
+        1640,
+        "d35ce1671e8039c7e8e49bc327df129bd3bebbe9"
+      ],
+      "mopd_teachers.json": [
+        699,
+        "739c84545f88cd32cfe1bb3d62c91936f058a0fd"
+      ],
+      "release_manifest.json": [
+        3356,
+        "0d35c2850e48cb0940bef2f1018e97ded88e995b"
+      ],
+      "tokenizer.json": [
+        11422817,
+        "79cb3c783570f1b8fe73b9ed530ae50cae9ce4b6344c0b5edefc50478847eaa4"
+      ],
+      "tokenizer_config.json": [
+        692,
+        "9a87e3822403fb40a9524bb75edb66c6f0585750"
+      ],
+      "training/training_config.json": [
+        1715,
+        "2d7c5268afafc0d50c3d8955a9da271d382ea3d0"
+      ]
+    }
+  },
+  "pb09204048/Qwen3-4B-Code-RL-Specialist": {
+    "revision": "7f7c671caed058d866b7f4e5ee7d2926d2788bef",
+    "files": {
+      "LICENSE": [
+        11343,
+        "6634c8cc3133b3848ec74b9f275acaaa1ea618ab"
+      ],
+      "README.md": [
+        10683,
+        "ccfe27fd5c68d00721ff04027c64fd4a82a2061a"
+      ],
+      "chat_template.jinja": [
+        4251,
+        "89b61d89a24787007b66c274cd65e394265891ee"
+      ],
+      "config.json": [
+        1594,
+        "aa4749eb108a5e5f1af9f36b183150f67cb6f7eb"
+      ],
+      "evaluation/protocol.json": [
+        2051,
+        "95c4eb725c0b6e50a43b437e088d0dad59683bf5"
+      ],
+      "generation_config.json": [
+        240,
+        "e72f0915e149a5b4ed953dfc9cdf890be156d94b"
+      ],
+      "model-00001-of-00003.safetensors": [
+        3978184840,
+        "7286d5adb990d96eb6adfa97f294ebc2fc5fa0906a32129ea490018d5d1422ac"
+      ],
+      "model-00002-of-00003.safetensors": [
+        3990066136,
+        "86fc8496c655ba0118c502b93d211d15b9c4b4adf27b6653d698251c83619847"
+      ],
+      "model-00003-of-00003.safetensors": [
+        854643392,
+        "012fe5a7e60200163b5a8beb65a5ec59fd2f600be696bf890dc39e7332b27b9e"
+      ],
+      "model.safetensors.index.json": [
+        32913,
+        "f8c7d5066ce83a5e01644357698340924d3e55d3"
+      ],
+      "model_provenance.json": [
+        1638,
+        "c7239166bb1a381b21a4054f6ff32c667421c234"
+      ],
+      "mopd_teachers.json": [
+        699,
+        "739c84545f88cd32cfe1bb3d62c91936f058a0fd"
+      ],
+      "release_manifest.json": [
+        3356,
+        "9bea7fb215a63ee2d85cf53c1188df02f42661a4"
+      ],
+      "tokenizer.json": [
+        11422817,
+        "79cb3c783570f1b8fe73b9ed530ae50cae9ce4b6344c0b5edefc50478847eaa4"
+      ],
+      "tokenizer_config.json": [
+        692,
+        "9a87e3822403fb40a9524bb75edb66c6f0585750"
+      ],
+      "training/training_config.json": [
+        1824,
+        "de610822138bdda638f788c7c7162b95ebf6f04f"
+      ]
+    }
+  },
+  "pb09204048/Qwen3-4B-IF-RL-Specialist": {
+    "revision": "7a33e14652da97d1da775c91982a374e383b8dce",
+    "files": {
+      "LICENSE": [
+        11343,
+        "6634c8cc3133b3848ec74b9f275acaaa1ea618ab"
+      ],
+      "README.md": [
+        10291,
+        "2ab088eb71b90c6742b7a845b3385a9262dc4830"
+      ],
+      "chat_template.jinja": [
+        4251,
+        "89b61d89a24787007b66c274cd65e394265891ee"
+      ],
+      "config.json": [
+        1594,
+        "aa4749eb108a5e5f1af9f36b183150f67cb6f7eb"
+      ],
+      "evaluation/protocol.json": [
+        2051,
+        "95c4eb725c0b6e50a43b437e088d0dad59683bf5"
+      ],
+      "generation_config.json": [
+        241,
+        "c1aa54f35418c1e2e0d65d7d18dad1a745e64d69"
+      ],
+      "model-00001-of-00003.safetensors": [
+        3978184840,
+        "2885e6bd78b36df5903d4eb1968ff2994c3e941e142e31e212fd8730a81c9d0c"
+      ],
+      "model-00002-of-00003.safetensors": [
+        3990066136,
+        "3b6c452dc077857d506216b67c42f9e9fbae3d91ba0577d7d12ea295e6ba13dc"
+      ],
+      "model-00003-of-00003.safetensors": [
+        854643392,
+        "62f393382496515eacda8b6e947a7f5a56937a290363158826b9371b4837d1db"
+      ],
+      "model.safetensors.index.json": [
+        32913,
+        "f8c7d5066ce83a5e01644357698340924d3e55d3"
+      ],
+      "model_provenance.json": [
+        1638,
+        "01b57667457b0d585bdf0cdd57f61693a52ded49"
+      ],
+      "mopd_teachers.json": [
+        699,
+        "739c84545f88cd32cfe1bb3d62c91936f058a0fd"
+      ],
+      "release_manifest.json": [
+        3353,
+        "eec07c84318cbf19a125a72ecbd04e1e09c34727"
+      ],
+      "tokenizer.json": [
+        11422817,
+        "79cb3c783570f1b8fe73b9ed530ae50cae9ce4b6344c0b5edefc50478847eaa4"
+      ],
+      "tokenizer_config.json": [
+        692,
+        "9a87e3822403fb40a9524bb75edb66c6f0585750"
+      ],
+      "training/training_config.json": [
+        1767,
+        "2ca7293d6eaf3e8eb5bee9d2454ce50c3637a1be"
+      ]
+    }
+  }
+}

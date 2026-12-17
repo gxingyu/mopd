@@ -73,6 +73,8 @@ from verl.utils.rollout_skip import RolloutSkip
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
+from verl.workers.actor import stale_metrics
+from verl.workers.actor.reuse import reuse_limits
 from verl.workers.actor.mt_opd import (
     apply_teacher_conflict_policy,
     build_domain_weights,
@@ -80,6 +82,9 @@ from verl.workers.actor.mt_opd import (
     compute_domain_share_metrics,
     compute_teacher_conflict_metrics,
     select_routed_teacher_logprobs,
+    route_sampled_scores,
+    completed_response_mask,
+    sampled_response_trace,
 )
 
 
@@ -90,6 +95,22 @@ def _pop_direct_opd_rollout_options(config) -> dict:
         if "reward_mode" in rollout:
             del rollout["reward_mode"]
     return options
+
+
+def _drop_teacher_intermediates(batch: DataProto, *, refresh_advantage: bool) -> None:
+    """Keep the routed teacher scores only when the actor will reuse them."""
+    for key in (
+        "teacher_top_k_ids",
+        "teacher_top_k_log_probs",
+        "teacher_entropy",
+        "overlap_mask",
+        "teacher_in_student_mask",
+        "student_log_probs_on_teacher_ids",
+    ):
+        if key in batch.batch.keys():
+            batch.batch.pop(key)
+    if not refresh_advantage and "teacher_on_student_log_probs" in batch.batch.keys():
+        batch.batch.pop("teacher_on_student_log_probs")
 
 
 def _ensure_validation_data_source(batch: DataProto) -> None:
@@ -642,6 +663,17 @@ class RayPPOTrainer:
         self.reward_mode = self.direct_opd_options["reward_mode"]
         self.use_delta_opd = self.reward_mode == "delta_opd"
         self.use_mt_opd = self.reward_mode == "mt_opd"
+        self.sampled_mt = self.use_mt_opd and bool(OmegaConf.select(self.config, "mt_opd.sampled_token"))
+        self.mask_truncated_mt = bool(OmegaConf.select(self.config, "mt_opd.mask_truncated"))
+        if self.mask_truncated_mt and not self.sampled_mt:
+            raise ValueError("mt_opd.mask_truncated requires sampled-token MT-OPD")
+        self.stale_metrics_path = (
+            OmegaConf.select(self.config, "mt_opd.stale_metrics_path") if self.use_mt_opd else None
+        )
+        self.mt_reuse_limits = reuse_limits(
+            self.config.actor_rollout_ref.actor,
+            list(OmegaConf.select(self.config, "mt_opd.teacher_domains") or []) if self.use_mt_opd else [],
+        )
         # ExOPD combines the standard OPD reward with the Direct-OPD
         # teacher/reference gap, so it needs the same reference scorer as
         # delta_opd. lambda == 1 reduces it to plain opd_kl.
@@ -751,6 +783,20 @@ class RayPPOTrainer:
                     f"mt_opd.conflict_policy must be none|mask|consensus, got "
                     f"{self.mt_conflict_policy!r}"
                 )
+            if self.sampled_mt:
+                actor = self.config.actor_rollout_ref.actor
+                if (self.config.actor_rollout_ref.rollout.get("log_prob_top_k", 0) != 0
+                        or self.mt_target_gradient_shares is not None or self.mt_conflict_policy != "none"
+                        or self.mt_domain_weighting != "domain_routing" or self.mt_reuse_limits
+                        or actor.policy_loss.loss_mode != "vanilla"
+                        or (actor.get("opd_refresh_advantage", False) and (
+                            self.config.algorithm.use_kl_in_reward or actor.use_kl_loss
+                            or OmegaConf.select(self.config, "reward_model.reward_kwargs.compute_true_reward")
+                            or actor.ppo_mini_batch_size != self.config.data.train_batch_size
+                            or self.config.actor_rollout_ref.rollout.n != 1
+                        ))
+                        or actor.loss_agg_mode != "token-mean" or self.config.algorithm.adv_estimator != "token_reward_direct"):
+                    raise ValueError("Sampled MT-OPD requires unweighted vanilla token-mean, direct rewards and K=0; refresh requires pure OPD and one update per epoch")
             self.mt_conflict_nats: float = float(
                 OmegaConf.select(mt_opd_cfg, "conflict_nats") or 1.0
             )
@@ -1942,6 +1988,35 @@ class RayPPOTrainer:
 
                     if "response_mask" not in batch.batch.keys():
                         batch.batch["response_mask"] = compute_response_mask(batch)
+                    if self.sampled_mt and (self.mask_truncated_mt or self.config.mt_opd.get("response_trace_path")):
+                        stops = self.config.actor_rollout_ref.rollout.stop_token_ids
+                        trace = sampled_response_trace(
+                            batch.batch, batch.non_tensor_batch["domain"], stops
+                        )
+                        record = dict(step=self.global_steps, rows=trace)
+                        if self.mask_truncated_mt:
+                            # Replace only the optimization mask before rebalancing. The
+                            # attention mask and trace still describe the real rollout.
+                            keep = completed_response_mask(
+                                batch.batch["responses"], batch.batch["response_mask"],
+                                stops, self.config.data.max_response_length,
+                            )
+                            batch.batch["response_mask"] = keep
+                            for row, count in zip(trace, keep.sum(-1).tolist(), strict=True):
+                                if count != (0 if row["hit_limit"] else row["tokens"]):
+                                    raise RuntimeError("MT-OPD response mask disagrees with raw stop trace")
+                                row["loss_tokens"] = int(count)
+                            record["skipped"] = not bool(keep.any())
+                            metrics["mt_opd/masked_trajectories"] = sum(row["hit_limit"] for row in trace)
+                            metrics["mt_opd/loss_tokens"] = int(keep.sum())
+                        if self.config.mt_opd.get("response_trace_path"):
+                            with open(self.config.mt_opd.response_trace_path, "a") as stream:
+                                print(json.dumps(record), file=stream)
+                        if record.get("skipped"):
+                            # Global batch, before dispatch. No optimizer, scheduler,
+                            # checkpoint or step advance. Fetch the next prompt batch.
+                            print("All sampled responses truncated, replacing batch", self.global_steps)
+                            continue
                     # Balance the number of valid tokens across DP ranks.
                     # NOTE: This usually changes the order of data in the `batch`,
                     # which won't affect the advantage calculation (since it's based on uid),
@@ -1970,7 +2045,7 @@ class RayPPOTrainer:
                             kl_estimator = self.config.actor_rollout_ref.rollout.get("kl_estimator", "k1")
                             reward_weight_mode = self.config.actor_rollout_ref.rollout.get("reward_weight_mode", "student_p")
                             reward_mode = self.reward_mode
-                            if reward_mode in {"delta_opd", "mt_opd"} and top_k <= 0:
+                            if reward_mode in {"delta_opd", "mt_opd"} and top_k <= 0 and not self.sampled_mt:
                                 raise ValueError(f"reward_mode={reward_mode} requires actor_rollout_ref.rollout.log_prob_top_k > 0")
 
                             # pass global_steps and is_plot config to rm_wg
@@ -1988,9 +2063,22 @@ class RayPPOTrainer:
                             
                             with marked_timer("compute_rm_score", timing_raw, color="magenta"):
                                 teacher_data = self.rm_wg.compute_rm_score(batch)
-                                batch = batch.union(teacher_data)
+                                if not self.sampled_mt:
+                                    batch = batch.union(teacher_data)
 
-                            if reward_mode in ("delta_opd", "exopd"):
+                            if self.sampled_mt:
+                                # The 2D RM path already subtracts the same frozen student logp.
+                                scores = [teacher_data.batch["rm_scores"]]
+                                for i, wg in enumerate(self.mt_rm_wgs, 1):
+                                    with marked_timer(f"compute_mt_rm_{i}_score", timing_raw, color="magenta"):
+                                        scores.append(wg.compute_rm_score(batch).batch["rm_scores"])
+                                labels = batch.non_tensor_batch.get("domain")
+                                mask = batch.batch["response_mask"]
+                                routed = route_sampled_scores(scores, labels, self.mt_teacher_domains, mask)
+                                batch.batch["rm_scores"] = routed
+                                metrics.update(compute_domain_share_metrics(labels, mask, routed))
+                                metrics["mt_opd/rm_scores_mean"] = masked_mean(routed, mask).item()
+                            elif reward_mode in ("delta_opd", "exopd"):
                                 if self.teacher_ref_rm_wg is None:
                                     raise ValueError(f"reward_mode={reward_mode} requires teacher_ref_rm_wg")
                                 if reward_mode == "exopd":
@@ -3475,19 +3563,11 @@ class RayPPOTrainer:
 
                     self._dump_data_proto(batch, timing_raw, stage="post_advantage")
 
-                    # Pop unused keys to save memory before PPO update
-                    keys_to_pop = [
-                        "teacher_on_student_log_probs",
-                        "teacher_top_k_ids",
-                        "teacher_top_k_log_probs",
-                        "teacher_entropy",
-                        "overlap_mask",
-                        "teacher_in_student_mask",
-                        "student_log_probs_on_teacher_ids",
-                    ]
-                    for key in keys_to_pop:
-                        if key in batch.batch.keys():
-                            batch.batch.pop(key)
+                    _drop_teacher_intermediates(
+                        batch,
+                        refresh_advantage=self.use_mt_opd
+                        and self.config.actor_rollout_ref.actor.get("opd_refresh_advantage", False),
+                    )
 
                     # update critic
                     if self.use_critic:
@@ -3524,9 +3604,28 @@ class RayPPOTrainer:
                                 else:
                                     metrics["actor/adaptive_kl_loss_missing_reward"] = 1
                             batch.meta_info["actor_kl_loss_coef"] = float(actor_config.kl_loss_coef)
+                            track_drift = bool(self.stale_metrics_path) and actor_config.policy_loss.loss_mode in (
+                                "vanilla", "cispo_opd"
+                            )
+                            if track_drift or self.mt_reuse_limits:
+                                batch.batch["domain_id"] = stale_metrics.encode_domains(
+                                    batch.non_tensor_batch["domain"], self.mt_teacher_domains
+                                )
+                                batch.meta_info["mt_opd_track_drift"] = track_drift
+                                batch.meta_info["mt_opd_reuse_limits"] = self.mt_reuse_limits
+                            if self.sampled_mt:
+                                batch.meta_info["sampled_mt"] = True
                             actor_output = self.actor_rollout_wg.update_actor(batch)
-                        actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
-                        metrics.update(actor_output_metrics)
+                        worker_metrics = actor_output.meta_info["metrics"]
+                        drift = worker_metrics.pop("_mt_opd_drift", None)
+                        metrics.update(reduce_metrics(worker_metrics))
+                        if drift is not None:
+                            metrics.update(
+                                stale_metrics.reduce_drift(
+                                    drift, self.mt_teacher_domains,
+                                    0 if self.sampled_mt else batch.batch["advantages"].shape[-1], actor_config
+                                )
+                            )
 
                 # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
                 esi_close_to_expiration = should_save_ckpt_esi(
@@ -3597,6 +3696,8 @@ class RayPPOTrainer:
                     self.train_dataloader.sampler.update(batch=batch)
 
                 # TODO: make a canonical logger that supports various backend
+                if self.stale_metrics_path:
+                    stale_metrics.append_step(self.stale_metrics_path, self.global_steps, metrics)
                 logger.log(data=metrics, step=self.global_steps)
 
                 progress_bar.update(1)

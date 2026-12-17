@@ -13,12 +13,30 @@ import torch
 
 __all__ = [
     "build_domain_weights",
+    "route_sampled_scores",
     "select_routed_teacher_logprobs",
     "compute_domain_share_metrics",
     "compute_teacher_conflict_metrics",
     "compute_domain_loss_weights",
     "apply_teacher_conflict_policy",
 ]
+
+
+def route_sampled_scores(scores, labels, domains, mask):
+    """Select one teacher's sampled-token log p_T - log p_old per response."""
+    if len(scores) != len(domains) or len(set(domains)) != len(domains) or not domains:
+        raise ValueError("Expected one teacher per distinct domain")
+    if mask.ndim != 2 or any(score.shape != mask.shape for score in scores):
+        raise ValueError("Expected sampled scores and response mask of shape [B,T]")
+    if labels is None or len(labels) != len(mask):
+        raise ValueError("Missing domain labels in sampled MT-OPD")
+    indices = {domain: i for i, domain in enumerate(domains)}
+    if any(str(d) not in indices for d in labels):
+        raise ValueError("Unknown domain in sampled MT-OPD")
+    device = scores[0].device
+    ids = torch.tensor([indices[str(d)] for d in labels], device=device)
+    selected = torch.stack(scores, dim=1)[torch.arange(len(labels), device=device), ids]
+    return selected.masked_fill(~mask.to(device=device, dtype=torch.bool), 0)
 
 
 def build_domain_weights(
@@ -560,3 +578,41 @@ def compute_teacher_conflict_metrics(
                 (contested[idx] * m).sum() / d_denom
             ).item()
     return out
+
+
+def completed_response_mask(responses, raw_mask, stops, limit):
+    """Drop a whole non-terminated rollout. Keep EOS even at the final position."""
+    from verl.utils.torch_functional import get_response_mask
+
+    if responses.ndim != 2 or responses.shape[1] != limit or not stops:
+        raise ValueError("Expected fixed-width responses and explicit stop IDs")
+    if not torch.equal(raw_mask, get_response_mask(responses, list(stops))):
+        raise ValueError("Expected the unmodified sampled response mask")
+    last = raw_mask.long().sum(-1, keepdim=True) - 1
+    end = responses.gather(1, last)
+    complete = torch.isin(end, responses.new_tensor(list(stops)))
+    return raw_mask * complete
+
+
+def sampled_response_trace(batch, labels, stops):
+    """Validate the unbalanced, global batch and record only prompt digests and lengths."""
+    import hashlib
+
+    from verl.utils.torch_functional import get_response_mask
+
+    responses = batch["responses"]
+    mask = batch["response_mask"]
+    if not stops or not mask.any() or not torch.equal(mask, get_response_mask(responses, list(stops))):
+        raise ValueError("Invalid sampled-token mask or empty batch")
+    lengths = mask.long().sum(-1)
+    last = responses.gather(1, (lengths - 1).unsqueeze(-1)).flatten()
+    prompts = batch["prompts"]
+    valid = batch["attention_mask"][:, : prompts.size(1)].bool()
+    result = []
+    for idx, domain in enumerate(labels):
+        n, end = int(lengths[idx]), int(last[idx])
+        ids = prompts[idx][valid[idx]].cpu().numpy().astype("<i8")
+        result.append(dict(domain=str(domain), prompt_hash=hashlib.sha256(ids.tobytes()).hexdigest(),
+                           response_hash=hashlib.sha256(responses[idx, :n].cpu().numpy().astype("<i8").tobytes()).hexdigest(),
+                           tokens=n, last_token=end, hit_limit=n == responses.size(1) and end not in stops))
+    return result

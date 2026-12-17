@@ -98,7 +98,8 @@ def score_ifeval_like(df: pd.DataFrame, *, ifbench: bool, details_dir: Path | No
         if str(ifbench_repo) not in sys.path:
             sys.path.insert(0, str(ifbench_repo))
         import evaluation_lib  # type: ignore
-        import instructions_registry  # type: ignore
+        # Use the judge's own registry with both packaged and flat IFBench checkouts.
+        instructions_registry = evaluation_lib.instructions_registry
         patch_registry_missing(instructions_registry, google_instructions_registry)
     else:
         from .google_ifeval import evaluation_lib

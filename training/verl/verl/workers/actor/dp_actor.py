@@ -44,6 +44,9 @@ from verl.utils.ulysses import (
 )
 from verl.workers.actor import BasePPOActor
 from verl.workers.actor.mt_opd import refresh_opd_advantage
+from verl.workers.actor.reuse import active_count, active_mask, global_scale, normalization_unit
+from verl.workers.actor.stale_metrics import drift_chunk, pack_epoch
+from verl.workers.actor.sampled_refresh import refresh_sampled, refresh_stats
 from verl.workers.config import ActorConfig
 
 __all__ = ["DataParallelPPOActor", "_compute_delta_opd_rm_scores"]
@@ -969,6 +972,17 @@ class DataParallelPPOActor(BasePPOActor):
         if "format_mask" in data.batch.keys():
             select_keys.append("format_mask") # (bsz, 1)
 
+        track_drift = "domain_id" in data.batch.keys() and data.meta_info.get("mt_opd_track_drift", False)
+        sampled_mt = data.meta_info.get("sampled_mt", False)
+        if sampled_mt and data.batch["advantages"].ndim != 2:
+            raise ValueError("Sampled MT-OPD expects 2D advantages")
+        limits = data.meta_info.get("mt_opd_reuse_limits", {})
+        normalization = self.config.get("reuse_normalization", "auto")
+        if normalization != "auto" and self.config.loss_agg_mode != "token-mean":
+            raise ValueError("Explicit reuse normalization requires a token-mean baseline")
+        if track_drift or limits:
+            select_keys.append("domain_id")
+
         # MT-OPD M1: per-sequence loss weight that rebalances gradient share across
         # domains. A tensor rather than the domain labels themselves, so it rides the
         # same dynamic-batch reordering as advantages.
@@ -1016,8 +1030,17 @@ class DataParallelPPOActor(BasePPOActor):
         on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
 
         metrics = {}
-        for _ in range(self.config.ppo_epochs):
+        for epoch_idx in range(self.config.ppo_epochs):
+            blocked = [idx for idx, limit in limits.items() if epoch_idx >= limit]
+            unit = "token" if sampled_mt else normalization_unit(normalization, epoch_idx, blocked)
+            drift_chunks = []
             for batch_idx, mini_batch in enumerate(mini_batches):
+                scale = None
+                if unit:
+                    scale, count = global_scale(mini_batch.batch, blocked, get_device_id(), unit)
+                    # reduce_metrics uses min for *any* key containing "min", including "mini".
+                    key = f"mt_opd/epoch_{epoch_idx}/active_{unit}s"
+                    append_to_dict(metrics, {f"{key}_per_update": count, f"{key}_min": count})
                 if self.config.use_dynamic_bsz:
                     max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
                     micro_batches, _ = prepare_dynamic_batch(mini_batch, max_token_len=max_token_len)
@@ -1033,7 +1056,7 @@ class DataParallelPPOActor(BasePPOActor):
                     micro_batch = micro_batch.to(get_device_id())
                     micro_batch_metrics = {}
                     model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
-                    response_mask = model_inputs["response_mask"]
+                    response_mask = active_mask(model_inputs, blocked) if unit else model_inputs["response_mask"]
                     old_log_prob = model_inputs["old_log_probs"]
                     advantages = model_inputs["advantages"]
 
@@ -1056,18 +1079,26 @@ class DataParallelPPOActor(BasePPOActor):
                     entropy_coeff = self.config.entropy_coeff
                     loss_agg_mode = self.config.loss_agg_mode
 
-                    if self.config.use_dynamic_bsz:
+                    if unit:
+                        # In sample mode take each sequence's token mean first. A single
+                        # sequence already has this mean in the original token-mean path.
+                        if unit == "sample" and response_mask.size(0) > 1:
+                            loss_agg_mode = "seq-mean-token-mean"
+                        # Cancel the local mean and compensate for FSDP gradient averaging.
+                        loss_scale_factor = active_count(response_mask, unit).item() * scale
+                    elif self.config.use_dynamic_bsz:
                         loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
                     else:
                         loss_scale_factor = 1 / self.gradient_accumulation
 
                     # all return: (bsz, response_length)
-                    calculate_entropy = False
+                    calculate_entropy = sampled_mt and track_drift
                     if entropy_coeff != 0:
                         calculate_entropy = True
                     
                     # Check if we have 3D advantages (top-k sampling case)
                     # If so, we need to recompute top-k log probs for correct gradient
+                    refresh_sums = None
                     if advantages.dim() == 3:
                         top_k = advantages.shape[-1]
                         # For union strategy, use union_top_k_ids; otherwise use student_top_k_ids
@@ -1097,7 +1128,7 @@ class DataParallelPPOActor(BasePPOActor):
                             and not on_policy
                             and "teacher_on_student_log_probs" in model_inputs
                         ):
-                            advantages = refresh_opd_advantage(
+                            refreshed = refresh_opd_advantage(
                                 student_top_k_log_probs=topk_log_probs,
                                 teacher_on_student_log_probs=model_inputs[
                                     "teacher_on_student_log_probs"
@@ -1105,13 +1136,26 @@ class DataParallelPPOActor(BasePPOActor):
                                 response_mask=response_mask,
                                 reward_weight_mode=self._opd_reward_weight_mode,
                             )
+                            # Compare on the same student IDs, before applying domain weights.
+                            delta = (refreshed - advantages).abs().sum(dim=-1)
+                            micro_batch_metrics[f"mt_opd/m4_advantage_l1/epoch_{epoch_idx}"] = (
+                                verl_F.masked_mean(delta, response_mask).item()
+                            )
                             micro_batch_metrics["mt_opd/m4_advantage_refreshed"] = 1.0
+                            advantages = refreshed
 
                     else:
-                        _, log_prob, *_ = self._forward_micro_batch(
+                        entropy, log_prob, *_ = self._forward_micro_batch(
                             model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
                         )
                         log_prob_for_loss = log_prob
+                        if sampled_mt and self._opd_refresh_advantage:
+                            fixed = advantages
+                            advantages = refresh_sampled(fixed, old_log_prob, log_prob, response_mask)
+                            if track_drift:
+                                refresh_sums = refresh_stats(
+                                    fixed, advantages, old_log_prob, log_prob, response_mask, self.config
+                                )
 
                     # MT-OPD M1: rebalance each domain's share of the gradient. Applied
                     # here, after M4, so a refreshed advantage still carries the domain
@@ -1132,7 +1176,7 @@ class DataParallelPPOActor(BasePPOActor):
                         )
 
                     format_mask = None
-                    if "format_mask" in model_inputs.keys():
+                    if not unit and "format_mask" in model_inputs.keys():
                         format_mask = model_inputs["format_mask"]
             
 
@@ -1140,7 +1184,7 @@ class DataParallelPPOActor(BasePPOActor):
                     if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
                         old_log_prob = model_inputs["old_log_probs"]
                     else:
-                        if on_policy:
+                        if on_policy and not sampled_mt:
                             print("on_policy")
                             # For on-policy (ppo_epochs=1), use current policy as "old"
                             # log_prob_for_loss is already 3D for top-k case
@@ -1175,7 +1219,12 @@ class DataParallelPPOActor(BasePPOActor):
                     # clip_cov -> verl.trainer.ppo.core_algos.compute_policy_loss_clip_cov
                     policy_loss_fn = get_policy_loss_fn(loss_mode)
 
-                    # Compute policy loss (any function is expected to return 2 values)
+                    loss_kwargs = {}
+                    if loss_mode == "cispo_opd":
+                        loss_kwargs.update(sampled_log_prob=log_prob, sampled_old_log_prob=model_inputs["old_log_probs"])
+                    elif track_drift:
+                        loss_kwargs["return_topk_clip_counts"] = True
+
                     pg_loss, pg_metrics = policy_loss_fn(
                         old_log_prob=old_log_prob,
                         log_prob=log_prob_for_loss,  # 3D for top-k, 2D otherwise
@@ -1185,7 +1234,17 @@ class DataParallelPPOActor(BasePPOActor):
                         config=self.config,
                         rollout_is_weights=rollout_is_weights,
                         format_mask=format_mask,
+                        **loss_kwargs,
                     )
+                    if track_drift:
+                        # Use sampled-token scores even when the PPO loss operates
+                        # on 3D candidates or replaces old_log_prob on-policy.
+                        counts = pg_metrics.pop("_topk_clip_counts", None)
+                        if counts is None:
+                            counts = torch.zeros_like(model_inputs["domain_id"])
+                        drift_chunks.append(drift_chunk(
+                            model_inputs, log_prob, response_mask, counts, entropy if sampled_mt else None, refresh_sums
+                        ))
                     micro_batch_metrics.update(pg_metrics)
 
                     if entropy_coeff != 0:
@@ -1208,9 +1267,9 @@ class DataParallelPPOActor(BasePPOActor):
                         micro_batch_metrics["actor/kl_loss"] = kl_loss.detach().item() * loss_scale_factor
                         micro_batch_metrics["actor/kl_coef"] = effective_kl_loss_coef
 
-                    if self.config.use_dynamic_bsz:
-                        # relative to the dynamic bsz
-                        loss = policy_loss * loss_scale_factor
+                    # Empty local shards must participate in the same FSDP backward calls.
+                    if loss_scale_factor == 0:
+                        loss = log_prob_for_loss.reshape(-1)[:0].sum()
                     else:
                         loss = policy_loss * loss_scale_factor
                     loss.backward()
@@ -1218,8 +1277,21 @@ class DataParallelPPOActor(BasePPOActor):
                     micro_batch_metrics["actor/pg_loss"] = pg_loss.detach().item() * loss_scale_factor
                     append_to_dict(metrics, micro_batch_metrics)
 
+                if sampled_mt or limits or normalization != "auto":
+                    append_to_dict(metrics, {"mt_opd/skipped_update_fraction": float(scale == 0)})
+                if scale == 0:
+                    # An AdamW step with zero gradient would still move the model.
+                    continue
                 grad_norm = self._optimizer_step()
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, mini_batch_metrics)
+            if track_drift:
+                metrics.setdefault("_mt_opd_drift", []).append(pack_epoch(drift_chunks))
+        if track_drift:
+            # _optimizer_step skips non-finite norms. Empty global batches never reach it.
+            # These are synchronized updates, so compare ranks instead of adding them.
+            updates = sum(math.isfinite(norm) for norm in metrics.get("actor/grad_norm", []))
+            metrics["mt_opd/optimizer_updates_min"] = [updates]
+            metrics["mt_opd/optimizer_updates_max"] = [updates]
         self.actor_optimizer.zero_grad()
         return metrics
